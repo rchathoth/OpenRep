@@ -11,25 +11,31 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
   async function makePage(mock = false) {
     const context = await browser.newContext({ viewport: { width: 1000, height: 1100 }, hasTouch: true });
     if (mock) await context.addInitScript(() => {
-      window.engineMock = { mode: 'ok', calls: [], stops: [], terminated: 0, delay: 250, initDelay: 150, script: [], replies: [] };
+      window.engineMock = { mode: 'ok', calls: [], results: [], stops: [], initialized: 0, terminated: 0, delay: 250, initDelay: 150, script: [], replies: [], hold: false };
       window.Worker = class {
         postMessage(message) {
           const state = window.engineMock;
           if (message.type === 'init') {
-            if (state.mode === 'init-error') setTimeout(() => this.emit({ type: 'error', message: 'Engine unavailable; reload to retry.' }), 150);
-            else setTimeout(() => this.emit({ type: 'ready' }), state.initDelay);
+            state.initialized++;
+            setTimeout(() => this.emit(state.mode === 'init-error' ?
+              { type: 'error', message: 'Engine unavailable; reload to retry.' } : { type: 'ready' }), state.initDelay);
           } else if (message.type === 'stop') {
             state.stops.push(message.id);
+            delete state.release;
             clearTimeout(this.timer);
             this.timer = setTimeout(() => this.emit({ type: 'result', id: message.id, move: 'e2e4' }), 50);
           } else if (message.type === 'search') {
             state.calls.push(message);
-            const mode = state.mode;
             const black = message.fen.split(' ')[1] === 'b';
-            this.timer = setTimeout(() => {
+            const respond = () => {
+              delete state.release;
+              state.results.push(message);
+              const mode = state.mode;
               if (mode === 'validation-error' || mode === 'reply-error' && black) this.emit({ type: 'error', id: message.id, message: 'Engine search timed out. Please retry.' });
               else this.emit({ type: 'result', id: message.id, move: message.multiPV > 1 && state.replies.length ? state.replies.shift() : mode === 'scripted' ? state.script.shift() : mode === 'malformed' ? 'bad' : mode === 'illegal' ? 'e2e5' : mode === 'mate' ? 'g6g7' : mode === 'capture' ? 'a1a2' : mode === 'promotion' ? 'a7a8n' : black ? 'e7e5' : message.fen.includes('4P3') ? 'g1f3' : 'e2e4' });
-            }, state.delay);
+            };
+            if (state.hold) state.release = respond;
+            else this.timer = setTimeout(respond, state.delay);
           }
         }
         emit(data) { if (!this.dead) this.onmessage?.({ data }); }
@@ -42,7 +48,7 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
   }
   function helpers(page) {
     const fen = () => page.locator('.board-shell').getAttribute('data-fen');
-    const ready = () => page.waitForFunction(() => document.querySelector('[data-engine-status]')?.getAttribute('data-engine-status') === 'ready' && !document.querySelector('.board-status'));
+    const ready = () => page.waitForFunction(() => ['ready', 'thinking'].includes(document.querySelector('[data-engine-status]')?.getAttribute('data-engine-status')) && !document.querySelector('.board-status'));
     async function drop(from, to) {
       await page.locator('.board-shell').scrollIntoViewIfNeeded();
       const a = await page.locator(`[data-square="${from}"]`).boundingBox();
@@ -53,12 +59,13 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
       // detach before clicking toolbar buttons (the engine is still thinking).
       await page.waitForTimeout(75);
     }
-    async function start(side = 'w', mode = 'ok', wait = true, replyMoves = [], playerMoves = []) {
+    async function start(side = 'w', mode = 'ok', wait = true, replyMoves = [], playerMoves = [], hold = false) {
       await page.goto(base);
+      await page.evaluate(({ mode, replyMoves, playerMoves, hold }) => {
+        if (window.engineMock) Object.assign(window.engineMock, { mode, replies: replyMoves, script: playerMoves, hold });
+      }, { mode, replyMoves, playerMoves, hold });
       await page.getByRole('button', { name: 'Build your line' }).click();
       await page.getByLabel('Position name').fill('Test position');
-      await page.evaluate(mode => { if (window.engineMock) window.engineMock.mode = mode; }, mode);
-      await page.evaluate(({ replyMoves, playerMoves }) => { if (window.engineMock) { window.engineMock.script = playerMoves; window.engineMock.replies = replyMoves.map(move => typeof move === 'string' ? move : move.uci); } }, { replyMoves, playerMoves });
       if (side === 'b') await page.getByLabel('I play').selectOption('b');
       await page.getByRole('button', { name: 'Save and start training' }).click();
       if (wait) await ready();
@@ -91,7 +98,19 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     verifyDemo(await demonstrateEngine(live.page));
     console.log('PASS real worker stop, reuse, and main-thread responsiveness');
     const h = helpers(live.page);
-    await h.start();
+    await live.context.addInitScript(() => {
+      const BrowserWorker = window.Worker;
+      window.Worker = class extends BrowserWorker {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('message', ({ data }) => { if (data?.type === 'ready') window.stockfishReady = true; });
+        }
+      };
+    });
+    await live.page.goto(base);
+    await live.page.getByRole('button', { name: 'Build your line' }).click();
+    await live.page.getByLabel('Position name').fill('Offline position');
+    await live.page.waitForFunction(() => window.stockfishReady);
     const wasm = await live.page.request.get(`${base}/engine/stockfish-19.0.0/stockfish-19-lite-single.wasm`);
     assert.equal(wasm.status(), 200); assert.match(wasm.headers()['content-type'], /application\/wasm/);
     assert.match(wasm.headers()['cache-control'], /immutable/);
@@ -99,6 +118,8 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     const actions = [];
     live.page.on('request', request => { if (request.resourceType() !== 'websocket') actions.push(request.url()); });
     await live.context.setOffline(true);
+    await live.page.getByRole('button', { name: 'Save and start training' }).click();
+    await h.ready();
     for (let turn = 0; turn < 2; turn++) {
       const before = await h.fen();
       await live.page.getByRole('button', { name: 'Hint', exact: true }).click();
@@ -121,7 +142,7 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await live.page.waitForTimeout(350);
     await live.page.screenshot({ path: '/private/tmp/openreps-mobile.png', fullPage: true });
     await live.context.close();
-    console.log('PASS real WASM initialization, MIME/cache headers, removed eval endpoint, two offline turns, hints, Black start and mobile');
+    console.log('PASS real WASM initialization, MIME/cache headers, removed eval endpoint, offline start from warmed setup, two offline turns, hints, Black start and mobile');
 
     const { context, page } = await makePage(true);
     const { fen, ready, drop, start, custom } = helpers(page);
@@ -132,17 +153,32 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     const tapMove = async (from, to) => { await tap(from); await tap(to); };
     const selected = () => page.locator('[data-selected="true"]').count();
     const shot = name => page.screenshot({ path: `/private/tmp/openreps-${name}.png`, fullPage: true });
-    await start('b', 'ok', true, [{ uci: 'e2e4', count: 25 }]);
+    await start('b', 'ok', true, ['e2e4']);
     await page.waitForFunction(() => document.querySelector('.board-shell')?.getAttribute('data-fen')?.includes('4P3'));
-    assert.equal((await calls()).length, 1, 'Starting as Black should search opponent candidates');
+    assert.equal((await calls())[0].fen.split(' ')[1], 'w', 'Starting as Black should search opponent candidates first');
     assert.equal((await calls())[0].multiPV, 5);
     await start('w', 'ok', true, ['c7c5']);
-    await drop('e2', 'e4'); await ready();
-    assert.match(await fen(), /2p5/);
+    await page.waitForFunction(() => window.engineMock.results.length === 2);
+    assert.equal(await fen(), new Chess().fen());
     assert.deepEqual((await calls()).map(call => call.multiPV), [1, 5]);
+    await page.evaluate(() => {
+      const progress = document.querySelector('.session-progress');
+      window.moveTransitions = [];
+      const observer = new MutationObserver(() => {
+        window.moveTransitions.push({ plies: progress.value, at: performance.now() });
+        if (progress.value === 2) observer.disconnect();
+      });
+      observer.observe(progress, { attributeFilter: ['value'] });
+    });
+    await tapMove('e2', 'e4'); await ready();
+    const transitions = await page.evaluate(() => window.moveTransitions);
+    assert.deepEqual(transitions.map(({ plies }) => plies), [1, 2]);
+    assert.ok(transitions[1].at - transitions[0].at >= 90, 'A prepared reply must wait for the player tap animation');
+    assert.match(await fen(), /2p5/);
+    assert.equal((await calls()).filter(call => call.multiPV > 1).length, 1);
     assert.deepEqual(await page.locator('.move-pairs li').allTextContents(), ['1.e4c5']);
     assert.equal(await page.locator('.latest-move').textContent(), 'c5');
-    console.log('PASS local opponent search and exact player validation');
+    console.log('PASS precomputed opponent search and exact player validation');
     const castlePieces = [['wK','e1'],['wR','a1'],['wR','h1'],['bK','e8'],['bR','a8'],['bR','h8']];
     for (const [side, from, to, rook, rookTo, replyMove, useTap] of [
       ['w','e1','g1','h1','f1','e8c8',false],
@@ -169,7 +205,7 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await drop('e1', 'g1');
     await page.getByText('That move is not legal in this position.', { exact: true }).waitFor();
     assert.equal(await fen(), noCastle);
-    assert.equal((await calls()).length, 0);
+    assert.ok((await calls()).every(call => call.multiPV === 1));
     console.log('PASS custom castling rights, all four castles, rook taps, engine normalization and disabled rights');
     const depthLine = ['g1f3','b8a6','f3g1','d7d6','g1f3','d6d5','h2h4','f7f6','b1c3','a6b8'];
     async function reachDepth(side) {
@@ -253,14 +289,14 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     assert.equal(await page.getByRole('button', { name: 'Save and start training' }).evaluate(button => getComputedStyle(button).outlineStyle), 'solid');
     console.log('PASS touch editing, validation, reset, orientation and setup layouts');
 
-    await start(); const tapInitial = await fen();
+    await start('w', 'reply-error'); const tapInitial = await fen();
     await tap('e2'); assert.equal(await selected(), 1);
     await tap('e2'); assert.equal(await selected(), 0);
     await tap('e2'); await tap('d2');
     assert.equal(await page.locator('[data-square="d2"] [data-selected="true"]').count(), 1);
     await tap('d5');
     await page.getByText('That move is not legal in this position.', { exact: true }).waitFor();
-    assert.equal(await selected(), 0); assert.equal((await calls()).length, 0);
+    assert.equal(await selected(), 0); assert.ok((await calls()).every(call => call.fen === tapInitial || call.multiPV > 1));
     await tapMove('d2', 'd4'); await ready();
     assert.equal(await fen(), tapInitial); assert.equal(await selected(), 0);
     assert.match(await hint.textContent(), /Consider your opponent/);
@@ -269,7 +305,7 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await tap('e2');
     assert.equal(await page.locator('[data-square="e2"] [data-selected="true"][data-highlighted="true"]').count(), 1);
     await tap('e2');
-    await mode('reply-error'); await tapMove('e2', 'e4');
+    await tapMove('e2', 'e4');
     await page.getByRole('button', { name: 'Retry opponent reply' }).waitFor();
     await shot('retry');
     await mode('ok'); await page.getByRole('button', { name: 'Retry opponent reply' }).tap(); await ready();
@@ -279,16 +315,30 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     for (const width of [1440, 1000, 768, 390, 320]) {
       await layout(width); await shot(`ready-${width}`);
     }
-    await start(); await page.evaluate(() => { window.engineMock.delay = 1000; });
-    await page.getByRole('button', { name: 'Hint', exact: true }).tap();
-    await tapMove('e2', 'e4'); assert.equal(await selected(), 0);
-    await ready(); assert.equal(await fen(), tapInitial); assert.equal((await calls()).length, 1);
-    await start(); await page.evaluate(() => { window.engineMock.delay = 3000; });
+    const release = async (keepHolding = false) => {
+      await page.waitForFunction(() => typeof window.engineMock.release === 'function');
+      await page.evaluate(keepHolding => {
+        window.engineMock.hold = keepHolding;
+        window.engineMock.release();
+      }, keepHolding);
+    };
+    await start('w', 'ok', true, [], [], true);
+    await page.getByRole('button', { name: 'Hint', exact: true }).evaluate(button => { button.click(); button.click(); });
+    await drop('d2', 'd4');
+    await page.locator('.board-status').getByText('Checking…', { exact: true }).waitFor();
+    await page.locator('[data-square="d4"] [data-piece="wP"]').waitFor();
+    assert.equal(await fen(), tapInitial, 'Preview does not commit the move');
+    assert.equal(await page.locator('.session-progress').getAttribute('value'), '0');
+    assert.equal((await calls()).length, 1, 'Background analysis, hint and validation share one search');
     await tapMove('e2', 'e4');
-    assert.equal(await fen(), tapInitial, 'Tap does not commit before validation');
-    await tapMove('d2', 'd4');
-    await shot('thinking'); await ready(); assert.equal(new Chess(await fen()).turn(), 'w');
-    assert.equal((await calls()).length, 2, 'Busy taps do not queue a move');
+    await release();
+    await page.getByLabel('Incorrect move').waitFor();
+    await page.locator('[data-square="d2"] [data-piece="wP"]').waitFor();
+    await ready();
+    assert.equal(await fen(), tapInitial);
+    assert.equal((await calls()).filter(call => call.multiPV === 1).length, 1);
+    console.log('PASS shared hint and move-check search, unchecked drag preview, and rollback');
+
     await start('b'); await tapMove('e7', 'e5'); await ready();
     assert.equal(new Chess(await fen()).turn(), 'b');
     assert.equal(new Chess(await fen()).get('e5').color, 'b');
@@ -307,90 +357,87 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     console.log('PASS tap input, hints, underpromotion, Black, input locks, retries and training layouts');
 
-    await start(); const initial = await fen();
+    await start('w', 'validation-error', true, [], [], true);
+    const initial = await fen();
     await drop('e2', 'e5');
     await page.getByText('That move is not legal in this position.', { exact: true }).waitFor();
-    assert.equal((await calls()).length, 0); assert.equal(await hint.textContent(), '');
+    assert.equal((await calls()).length, 1);
+    assert.equal(await hint.textContent(), '');
     for (const failure of ['validation-error', 'malformed', 'illegal']) {
-      await mode(failure); await drop('e2', 'e4');
+      await mode(failure);
+      await drop('e2', 'e4');
+      await release(true);
       await page.getByText('Your move was not accepted.', { exact: false }).waitFor();
-      assert.equal(await fen(), initial); assert.equal(await hint.textContent(), '');
+      assert.equal(await fen(), initial);
+      assert.equal(await hint.textContent(), '');
+      await page.locator('[data-square="e2"] [data-piece="wP"]').waitFor();
     }
-    await mode('ok'); await drop('d2', 'd4');
+    await mode('ok'); await drop('d2', 'd4'); await release();
     await page.getByLabel('Incorrect move').waitFor(); await ready();
     assert.equal(await fen(), initial);
     const stableHint = await hint.textContent(); assert.match(stableHint, /Consider your opponent/);
-    const count = (await calls()).length;
+    const exactCount = (await calls()).filter(call => call.multiPV === 1).length;
     await drop('g1', 'f3'); await ready();
-    assert.equal(await hint.textContent(), stableHint); assert.equal((await calls()).length, count);
+    assert.equal(await hint.textContent(), stableHint);
+    assert.equal((await calls()).filter(call => call.multiPV === 1).length, exactCount);
     await page.getByRole('button', { name: 'Hint', exact: true }).click();
     assert.equal(await page.locator('.board-shell').getAttribute('data-hint-piece'), 'e2');
     await page.getByRole('button', { name: 'Hint', exact: true }).click();
     assert.equal(await page.locator('.board-shell').getAttribute('data-hint-move'), 'e2e4');
     await page.getByRole('button', { name: 'Hint', exact: true }).click();
     assert.equal(await page.locator('.board-shell').getAttribute('data-hint-stage'), '0');
-    await mode('reply-error'); await drop('e2', 'e4'); await drop('d2', 'd4');
-    await page.getByRole('button', { name: 'Retry opponent reply' }).waitFor();
-    assert.equal(new Chess(await fen()).turn(), 'b'); assert.equal((await calls()).length, count + 1);
-    assert.equal(await hint.textContent(), '');
-    await mode('ok'); await page.getByRole('button', { name: 'Retry opponent reply' }).click(); await ready();
-    assert.equal(new Chess(await fen()).turn(), 'w'); assert.equal((await calls()).length, count + 2);
-    console.log('PASS illegal/incorrect moves, engine errors, stable hints, exact cached bestmove, input lock and reply retry');
+    console.log('PASS illegal and malformed output, player retry, exact cached bestmove and stable hints');
 
-    await start();
-    await page.evaluate(() => { window.engineMock.delay = 1000; });
-    // Double clicks in one JS task must be guarded synchronously.
-    await page.getByRole('button', { name: 'Hint', exact: true }).evaluate(button => { button.click(); button.click(); });
-    await page.waitForFunction(() => window.engineMock.calls.length === 1);
-    await drop('e2', 'e4'); await ready();
-    assert.ok((await page.evaluate(() => window.engineMock.stops.length)) >= 1);
-    assert.equal(new Chess(await fen()).turn(), 'w');
-    console.log('PASS rapid hint clicks and hint-to-move cancellation');
-
-    await start(); await page.evaluate(() => { window.engineMock.delay = 1000; });
+    await start('w', 'ok', true, [], [], true);
     await drop('e2', 'e4'); assert.equal(await fen(), initial, 'Never commit before engine validation');
     await page.getByRole('button', { name: 'Home', exact: true }).click();
     await page.getByRole('button', { name: 'Build your line' }).waitFor();
-    await page.waitForTimeout(1100);
-    assert.ok((await page.evaluate(() => window.engineMock.terminated)) >= 1);
+    await page.waitForFunction(() => window.engineMock.stops.length === 1);
+    assert.equal(await page.evaluate(() => window.engineMock.terminated), 0);
     assert.equal(await page.locator('[data-engine-status]').count(), 0);
-    await page.getByRole('button', { name: 'Practice', exact: true }).last().click(); await ready(); assert.equal(await fen(), initial);
-    console.log('PASS leaving while thinking terminates engine and ignores old results');
+    await page.evaluate(() => { window.engineMock.hold = false; });
+    await page.getByRole('button', { name: 'Practice', exact: true }).last().click(); await ready();
+    assert.equal(await fen(), initial);
+    assert.equal(await page.evaluate(() => window.engineMock.initialized), 1);
+    await page.waitForFunction(() => window.engineMock.results.length === 2);
+    await page.getByRole('button', { name: 'Home', exact: true }).click();
+    await page.getByRole('button', { name: 'Practice', exact: true }).last().click(); await ready();
+    assert.equal((await calls()).length, 3, 'Re-entering the same position reuses both completed analyses');
+    console.log('PASS session cancellation, tab engine retention and tab-local cache reuse');
 
-    await start(); await page.evaluate(() => { window.engineMock.delay = 1000; });
-    await drop('e2', 'e4');
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    const visibility = state => page.evaluate(state => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
       document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await page.getByText('Engine search paused while this tab was hidden. Please retry.', { exact: true }).waitFor();
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await ready(); assert.equal(await fen(), initial);
-    await drop('e2', 'e4'); await ready(); assert.equal(new Chess(await fen()).turn(), 'w');
-    console.log('PASS tab suspension cancels without committing; retry resumes');
+    }, state);
+    await start('w', 'ok', true, [], [], true);
+    await tapMove('e2', 'e4');
+    await visibility('hidden');
+    await page.waitForFunction(() => window.engineMock.stops.length === 1);
+    assert.equal(await fen(), initial);
+    assert.equal((await calls()).length, 1);
+    await visibility('visible');
+    await release();
+    await ready(); assert.equal(new Chess(await fen()).turn(), 'w');
+    assert.equal(await page.locator('.session-progress').getAttribute('value'), '2');
+    assert.equal((await calls())[1].fen, initial);
+    assert.notEqual((await calls())[1].id, (await calls())[0].id);
+    console.log('PASS tab suspension resumes a pending move automatically after draining');
 
     await page.goto(base);
+    await page.evaluate(() => { window.engineMock.initDelay = 750; });
     await page.getByRole('button', { name: 'Build your line' }).click();
     await page.getByLabel('Position name').fill('Black position');
-    await page.evaluate(() => { window.engineMock.initDelay = 750; });
+    await page.waitForFunction(() => window.engineMock.initialized === 1);
     await page.getByLabel('I play').selectOption('b');
+    await visibility('hidden');
     await page.getByRole('button', { name: 'Save and start training' }).click();
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await page.getByRole('button', { name: 'Retry opponent reply' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-engine-status="ready"]'));
     assert.equal((await calls()).length, 0);
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await page.getByRole('button', { name: 'Retry opponent reply' }).click(); await ready();
+    await visibility('visible');
+    await ready();
     assert.equal(new Chess(await fen()).turn(), 'b');
-    console.log('PASS hiding during initialization defers the automatic opening move');
+    assert.equal(await page.evaluate(() => window.engineMock.initialized), 1);
+    console.log('PASS idle warming on setup and hidden initialization defers the opening search');
 
     await start('w', 'init-error', false);
     await page.getByText('Engine unavailable; reload to retry.', { exact: true }).waitFor();

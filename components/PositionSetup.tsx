@@ -3,11 +3,12 @@
 import { useBoardTap } from "@/components/useBoardTap";
 import { boardAppearance } from "@/components/boardAppearance";
 import { Icon } from "@/components/Brand";
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Chess } from "chess.js";
 import { availableCastlingRights, CASTLING_OPTIONS, positionToFen } from "@/lib/position";
-import { Chessboard, defaultPieces } from "react-chessboard";
-import type { PositionDataType } from "react-chessboard";
+import { defaultPieces } from "react-chessboard";
+import PracticeBoard from "@/components/PracticeBoard";
+import type { ChessboardOptions, PositionDataType } from "react-chessboard";
 
 type PositionSetupProps = { onStartTraining: (name: string, fen: string, playerSide: Side, boardOrientation: "white" | "black") => void; onBack: () => void };
 type Side = "w" | "b";
@@ -52,7 +53,40 @@ export default function PositionSetup({ onStartTraining, onBack }: PositionSetup
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  function onPieceDrop({ sourceSquare, targetSquare }: { sourceSquare: string; targetSquare: string | null }) {
+  useEffect(() => {
+    let warmed = false;
+    let cancelIdle: (() => void) | undefined;
+    const warmEngine = () => {
+      cancelIdle = undefined;
+      if (document.visibilityState === "visible") {
+        warmed = true;
+        // Load the lazy trainer during the same idle period so a warmed
+        // setup can enter training even if the connection drops.
+        void Promise.all([
+          import("@/lib/engine/tab-engine"),
+          import("@/components/TrainerBoard"),
+        ]).then(([{ getTabEngine }]) => getTabEngine().initialize()).catch(() => {});
+      }
+    };
+    const schedule = () => {
+      if (warmed || cancelIdle || document.visibilityState !== "visible") return;
+      if (typeof window.requestIdleCallback === "function") {
+        const id = window.requestIdleCallback(warmEngine);
+        cancelIdle = () => window.cancelIdleCallback(id);
+      } else {
+        const id = window.setTimeout(warmEngine, 200);
+        cancelIdle = () => window.clearTimeout(id);
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      cancelIdle?.();
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, []);
+
+  const onPieceDrop = useCallback(({ sourceSquare, targetSquare }: { sourceSquare: string; targetSquare: string | null }) => {
     if (!targetSquare) return false;
     setPosition((current) => {
       const piece = current[sourceSquare];
@@ -63,7 +97,7 @@ export default function PositionSetup({ onStartTraining, onBack }: PositionSetup
       return next;
     });
     return true;
-  }
+  }, []);
 
   function startTraining() {
     if (!name.trim()) { setError("Give this position a name."); return; }
@@ -84,17 +118,30 @@ export default function PositionSetup({ onStartTraining, onBack }: PositionSetup
     onStartTraining(name.trim(), fen, playerSide, boardOrientation);
   }
 
-  function removePiece(square: string) {
+  const removePiece = useCallback(({ square }: { square: string }) => {
     setPosition((current) => {
       if (!current[square]) return current;
       const next = { ...current };
       delete next[square];
       return next;
     });
-  }
+  }, []);
 
-  const boardTap = useBoardTap(({ square }) => removing ? removePiece(square) :
+  const boardTap = useBoardTap(({ square }) => removing ? removePiece({ square }) :
     setPosition((current) => ({ ...current, [square]: { pieceType: selectedPiece } })));
+
+  const options = useMemo<ChessboardOptions>(() => ({
+    ...boardAppearance,
+    position,
+    boardOrientation,
+    onPieceDrop,
+    onSquareClick: boardTap.onSquareClick,
+    showAnimations: false,
+    onSquareRightClick: removePiece,
+    allowDragOffBoard: true,
+    allowDragging: !removing,
+  }), [position, boardOrientation, onPieceDrop, boardTap, removePiece, removing]);
+  const availableRights = useMemo(() => availableCastlingRights(position), [position]);
 
   return (
     <section className="workspace setup-workspace" aria-labelledby="setup-title">
@@ -106,17 +153,7 @@ export default function PositionSetup({ onStartTraining, onBack }: PositionSetup
         <div className="board-frame">
           <div className="board-meta"><span className="board-meta-label">Opening practice</span><span><span className={`side-indicator side-${side}`} aria-hidden="true" />{side === "w" ? "White" : "Black"} to move</span></div>
           <div className="board-shell" {...boardTap.handlers}>
-            <Chessboard options={{
-              ...boardAppearance,
-              position,
-              boardOrientation,
-              onPieceDrop,
-              onSquareClick: boardTap.onSquareClick,
-              showAnimations: false,
-              onSquareRightClick: ({ square }) => removePiece(square),
-              allowDragOffBoard: true,
-              allowDragging: !removing,
-            }} />
+            <PracticeBoard options={options} />
           </div>
         </div>
         <div className="board-caption"><span>Arrange your position, then start.</span><span>5 moves per session</span></div>
@@ -163,7 +200,7 @@ export default function PositionSetup({ onStartTraining, onBack }: PositionSetup
           <p className="setup-note">Allow only if the king and rook have never moved.</p>
           <div className="castling-options">
             {CASTLING_OPTIONS.map(({ right, label }) => {
-              const available = availableCastlingRights(position).includes(right);
+              const available = availableRights.includes(right);
               return <label key={right} className="castling-option">
                 <input type="checkbox" checked={available && castlingRights.includes(right)} disabled={!available}
                   onChange={(event) => setCastlingRights((current) => event.target.checked ? current + right : current.replace(right, ""))} />

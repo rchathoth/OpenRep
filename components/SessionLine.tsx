@@ -1,7 +1,8 @@
+import { memo } from "react";
 import type { Move } from "chess.js";
 
 /** Presentation of committed history only; never infers or suggests a move. */
-export default function SessionLine({ moves }: { moves: Move[] }) {
+function SessionLine({ moves }: { moves: Move[] }) {
   const pairs = new Map<number, { white?: string; black?: string; last?: "w" | "b" }>();
   moves.forEach((move, index) => {
     const number = Number(move.before.split(" ")[5]);
@@ -22,3 +23,5 @@ export default function SessionLine({ moves }: { moves: Move[] }) {
     </ol> : <p className="line-empty">Your accepted moves and the engine’s replies will appear here.</p>}
   </section>;
 }
+
+export default memo(SessionLine);

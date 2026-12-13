@@ -251,3 +251,46 @@ test('candidate cancellation drains before exact player search and cannot leak c
   worker.emit({ type: 'result', id: 3, move: 'e2e4', lines });
   assert.deepEqual(await candidates, { move: 'e2e4', lines });
 });
+
+test('pausing drains and discards partial analysis, then restarts ahead of queued work with the same budget', async t => {
+  const { client, worker } = harness(t);
+  await ready(client, worker);
+  const first = client.findCandidateMoves({ fen, multiPV: 5, movetime: 500 });
+  const second = client.findBestMove({ fen });
+  await tick();
+  client.setPaused(true);
+  assert.deepEqual(worker.sent.at(-1), { type: 'stop', id: 1 });
+  worker.result(1, 'd2d4');
+  await tick();
+  assert.equal(worker.searches().length, 1);
+  client.setPaused(false);
+  const resumed = worker.searches()[1];
+  assert.deepEqual(resumed, { ...worker.searches()[0], id: resumed.id });
+  assert.notEqual(resumed.id, 1);
+  worker.result(1, 'g1f3');
+  worker.result(resumed.id, 'e2e4');
+  assert.equal((await first).move, 'e2e4');
+  assert.equal(worker.searches()[2].multiPV, 1);
+  worker.result(worker.searches()[2].id, 'd2d4');
+  assert.equal(await second, 'd2d4');
+});
+
+test('a session can cancel while a visibility stop drains; an initially hidden search waits for visibility', async t => {
+  const { client, worker } = harness(t, { stopTimeoutMs: 5 });
+  client.setPaused(true);
+  const controller = new AbortController();
+  const search = client.findBestMove({ fen, signal: controller.signal });
+  worker.emit({ type: 'ready' });
+  await tick();
+  assert.equal(worker.searches().length, 0);
+  client.setPaused(false);
+  client.setPaused(true);
+  controller.abort();
+  await assert.rejects(search, { name: 'AbortError' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(worker.terminated, false);
+  assert.equal(worker.sent.filter(({ type }) => type === 'stop').length, 1);
+  worker.result(1);
+  client.setPaused(false);
+  assert.equal(worker.searches().length, 1);
+});

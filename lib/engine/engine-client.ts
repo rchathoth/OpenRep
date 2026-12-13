@@ -28,6 +28,8 @@ export class EngineClient implements MoveEngine {
   private settings: EngineSettings;
   private status: EngineStatus = "starting";
   private disposed = false;
+  private paused = false;
+  private draining = false;
   private nextId = 1;
   private queue: Pending[] = [];
   private active?: Pending;
@@ -108,7 +110,7 @@ export class EngineClient implements MoveEngine {
   }
 
   private pump() {
-    if (this.active || this.status !== "ready" || this.disposed) return;
+    if (this.paused || this.active || this.status !== "ready" || this.disposed) return;
     const entry = this.queue.shift();
     if (!entry) return;
     this.active = entry;
@@ -135,6 +137,18 @@ export class EngineClient implements MoveEngine {
       const entry = this.active!;
       clearTimeout(this.timer);
       this.active = undefined;
+      if (this.draining) {
+        this.draining = false;
+        if (!entry.settled) {
+          // UCI may emit a partial bestmove after stop. Discard it and restart
+          // with a fresh ID and the original budget when the tab is visible.
+          entry.id = this.nextId++;
+          this.queue.unshift(entry);
+        }
+        this.setStatus("ready");
+        this.pump();
+        return;
+      }
       // A resumed tab can receive messages before its overdue timer fires.
       const late = entry.deadline !== undefined && Date.now() > entry.deadline;
       if (late) this.settle(entry, new Error("Engine search timed out. Please retry."));
@@ -150,13 +164,28 @@ export class EngineClient implements MoveEngine {
     if (entry.settled) return;
     this.settle(entry, error);
     this.queue = this.queue.filter((item) => item !== entry);
-    if (this.active === entry) {
-      clearTimeout(this.timer);
-      // Keep the active ID until bestmove drains; a late result must never be
-      // mistaken for the next FEN's result.
-      this.timer = setTimeout(() => this.fail(), this.options.stopTimeoutMs ?? 2_000);
-      this.post({ type: "stop", id: entry.id });
-    }
+    if (this.active === entry) this.drainActive();
+  }
+
+  private watchDrain() {
+    clearTimeout(this.timer);
+    // Background timer throttling shouldn't turn a pause into a worker failure.
+    if (!this.paused) this.timer = setTimeout(() => this.fail(), this.options.stopTimeoutMs ?? 2_000);
+  }
+
+  private drainActive() {
+    if (!this.active || this.draining) return;
+    this.draining = true;
+    this.watchDrain();
+    this.post({ type: "stop", id: this.active.id });
+  }
+
+  setPaused(paused: boolean) {
+    if (this.paused === paused || this.disposed) return;
+    this.paused = paused;
+    if (this.draining) this.watchDrain();
+    else if (paused) this.drainActive();
+    else this.pump();
   }
 
   stop() {
@@ -172,6 +201,7 @@ export class EngineClient implements MoveEngine {
     this.rejectInit?.(error);
     if (this.active) this.settle(this.active, error);
     this.active = undefined;
+    this.draining = false;
     for (const entry of this.queue) this.settle(entry, error);
     this.queue = [];
     this.setStatus("unavailable");

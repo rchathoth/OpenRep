@@ -1,15 +1,7 @@
 @import "tailwindcss";
 
-@font-face {
-  font-family: "DM Sans";
-  src: url("/fonts/dm-sans/DMSans-Variable.ttf") format("truetype");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-
 :root {
-  --display-font: "DM Sans", Arial, sans-serif;
+  --display-font: var(--font-dm-sans), Arial, sans-serif;
   --page: #eae6e1;
   --surface: #fcfaf7;
   --text: #292521;

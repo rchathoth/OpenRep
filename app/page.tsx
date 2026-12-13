@@ -2,9 +2,14 @@
 
 import { useCallback, useEffect, useState } from "react";
 import PositionSetup from "@/components/PositionSetup";
-import TrainerBoard from "@/components/TrainerBoard";
+import dynamic from "next/dynamic";
 import { BrandMark } from "@/components/Brand";
 import { addCompletedLine, readSavedLines, writeSavedLines, type SavedLine } from "@/lib/saved-lines";
+
+const TrainerBoard = dynamic(() => import("@/components/TrainerBoard"), {
+  ssr: false,
+  loading: () => <p role="status">Loading training…</p>,
+});
 
 type Screen = { kind: "home" } | { kind: "setup" } | { kind: "training"; line: SavedLine; session: number };
 
@@ -41,12 +46,19 @@ export default function Home() {
     }
   }, []);
 
-  function createLine(name: string, fen: string, playerSide: "w" | "b", boardOrientation: "white" | "black") {
+  const createLine = useCallback((name: string, fen: string, playerSide: "w" | "b", boardOrientation: "white" | "black") => {
     const line: SavedLine = { id: crypto.randomUUID(), name, fen, playerSide, boardOrientation, completedLines: [] };
     if (update((current) => [...current, line])) setScreen({ kind: "training", line, session: 0 });
-  }
+  }, [update]);
 
-  const home = () => setScreen({ kind: "home" });
+  const home = useCallback(() => setScreen({ kind: "home" }), []);
+  const lineId = screen.kind === "training" ? screen.line.id : undefined;
+  const completeSession = useCallback((moves: string[]) => {
+    if (lineId) update((current) => addCompletedLine(current, lineId, moves));
+  }, [lineId, update]);
+  const practiceAgain = useCallback(() => {
+    setScreen((current) => current.kind === "training" ? { ...current, session: current.session + 1 } : current);
+  }, []);
   return <div className="app-main">
     <a className="skip-link" href="#practice">Skip to main content</a>
     <header className="app-header"><div className="header-inner">
@@ -66,7 +78,7 @@ export default function Home() {
         <p className="storage-note">Positions and progress are saved in this browser on this device.</p>
       </section>}
       {screen.kind === "setup" && <PositionSetup onStartTraining={createLine} onBack={home} />}
-      {screen.kind === "training" && <TrainerBoard key={`${screen.line.id}:${screen.session}`} startingFen={screen.line.fen} playerSide={screen.line.playerSide} boardOrientation={screen.line.boardOrientation} onBackToSetup={home} onPracticeAgain={() => setScreen({ ...screen, session: screen.session + 1 })} onComplete={(moves) => { update((current) => addCompletedLine(current, screen.line.id, moves)); }} />}
+      {screen.kind === "training" && <TrainerBoard key={`${screen.line.id}:${screen.session}`} startingFen={screen.line.fen} playerSide={screen.line.playerSide} boardOrientation={screen.line.boardOrientation} onBackToSetup={home} onPracticeAgain={practiceAgain} onComplete={completeSession} />}
       <footer className="workspace-footer"><span>Good moves come with practice.</span><span>Opening theory, put into practice.</span></footer>
     </main>
   </div>;

@@ -1,6 +1,6 @@
-import { Chess } from "chess.js";
+import { Chess, type Move } from "chess.js";
 import type { CandidateEngine, EngineAnalysis, EngineScore } from "./engine/types.ts";
-import { normalizeLegalUci } from "./training.ts";
+import { findLegalMove } from "./training.ts";
 import { getCompletionReason } from "./session.ts";
 
 export type OpponentMoveSource = "stockfish";
@@ -9,7 +9,6 @@ export type OpponentDependencies = { random?: () => number };
 function assertCurrent(game: Chess, fen: string, signal: AbortSignal) {
   signal.throwIfAborted();
   if (game.fen() !== fen) throw new Error("The position changed while choosing an opponent reply.");
-  if (getCompletionReason(game)) throw new Error("This training session is complete.");
 }
 
 function usableScore(score?: EngineScore): score is EngineScore {
@@ -24,19 +23,29 @@ function qualifies(score: EngineScore, best: EngineScore) {
   return score.type === "mate" && score.value <= best.value;
 }
 
-export function selectOpponentMove(fen: string, analysis: EngineAnalysis, random: () => number = Math.random): string {
-  const best = normalizeLegalUci(fen, analysis.move);
+type ReplyChoices = { best: string; alternatives: string[] };
+
+export function prepareReplyChoices(legalMoves: readonly Move[], analysis: EngineAnalysis): ReplyChoices {
+  const best = findLegalMove(legalMoves, analysis.move)?.lan;
   if (!best) throw new Error("Stockfish returned an invalid or illegal move. Please retry.");
-  const lines = analysis.lines.map(line => ({ ...line, move: normalizeLegalUci(fen, line.move) }));
+  const lines = analysis.lines.map(line => ({ ...line, move: findLegalMove(legalMoves, line.move)?.lan }));
   // Rank 1 belongs to the completed depth; bestmove may come from a newer,
   // incomplete iteration and is retained only as the safe fallback.
   const bestScore = lines[0]?.move ? lines[0].score : undefined;
   // Without exact scores for the legal lines, comparisons are not reliable.
-  if (!usableScore(bestScore) || lines.some(line => line.move && !usableScore(line.score))) return best;
-  const moves = [...new Set(lines.filter(line => line.move && usableScore(line.score) && qualifies(line.score, bestScore)).map(line => line.move!))];
-  if (moves.length <= 1) return best;
+  if (!usableScore(bestScore) || lines.some(line => line.move && !usableScore(line.score))) return { best, alternatives: [] };
+  const alternatives = [...new Set(lines.filter(line => line.move && usableScore(line.score) && qualifies(line.score, bestScore)).map(line => line.move!))];
+  return { best, alternatives };
+}
+
+export function sampleReply({ best, alternatives }: ReplyChoices, random: () => number = Math.random): string {
+  if (alternatives.length <= 1) return best;
   const value = random();
-  return Number.isFinite(value) && value >= 0 && value < 1 ? moves[Math.floor(value * moves.length)] : best;
+  return Number.isFinite(value) && value >= 0 && value < 1 ? alternatives[Math.floor(value * alternatives.length)] : best;
+}
+
+export function selectOpponentMove(fen: string, analysis: EngineAnalysis, random?: () => number): string {
+  return sampleReply(prepareReplyChoices(new Chess(fen).moves({ verbose: true }), analysis), random);
 }
 
 export async function getOpponentMove(
@@ -46,11 +55,21 @@ export async function getOpponentMove(
   dependencies: OpponentDependencies = {},
 ): Promise<{ move: string; source: OpponentMoveSource }> {
   signal.throwIfAborted();
-  if (getCompletionReason(game)) throw new Error("This training session is complete.");
   const fen = game.fen();
-  const analysis = await engine.findCandidateMoves({ fen, signal, multiPV: Math.min(5, game.moves().length) });
+  const legalMoves = game.moves({ verbose: true });
+  if (getCompletionReason(game, undefined, legalMoves.length)) throw new Error("This training session is complete.");
+  const choices = await getReplyChoices(fen, legalMoves, signal, engine);
   assertCurrent(game, fen, signal);
-  const move = selectOpponentMove(fen, analysis, dependencies.random);
+  const move = sampleReply(choices, dependencies.random);
   assertCurrent(game, fen, signal);
   return { move, source: "stockfish" };
+}
+
+
+export async function getReplyChoices(fen: string, legalMoves: readonly Move[], signal: AbortSignal, engine: CandidateEngine): Promise<ReplyChoices> {
+  signal.throwIfAborted();
+  if (legalMoves.length === 1) return { best: legalMoves[0].lan, alternatives: [] };
+  const analysis = await engine.findCandidateMoves({ fen, signal, multiPV: Math.min(5, legalMoves.length) });
+  signal.throwIfAborted();
+  return prepareReplyChoices(legalMoves, analysis);
 }
