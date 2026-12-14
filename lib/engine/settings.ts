@@ -7,6 +7,12 @@ export function defaultSettings(constrained = false): EngineSettings {
   return { movetime: constrained ? 500 : 1000, threads: 1, hashMb: 16 };
 }
 
+export function browserSettings() {
+  const constrained = typeof navigator !== "undefined" &&
+    (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || navigator.hardwareConcurrency <= 4);
+  return defaultSettings(constrained);
+}
+
 export function validateSettings(settings: EngineSettings) {
   validateMovetime(settings.movetime);
   if (settings.threads !== 1) throw new Error("This Stockfish build supports one thread.");

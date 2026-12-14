@@ -1,4 +1,4 @@
-import { defaultSettings, validateMovetime, validateSettings } from "./settings.ts";
+import { browserSettings, validateMovetime, validateSettings } from "./settings.ts";
 import type { CandidateRequest, EngineAnalysis, EngineCommand, EngineEvent, EngineRequest, EngineSettings, EngineStatus, MoveEngine } from "./types.ts";
 
 export type WorkerPort = Pick<Worker, "postMessage" | "terminate" | "onmessage" | "onerror" | "onmessageerror">;
@@ -40,9 +40,7 @@ export class EngineClient implements MoveEngine {
 
   constructor(options: Options = {}) {
     this.options = options;
-    const constrained = typeof navigator !== "undefined" &&
-      (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || navigator.hardwareConcurrency <= 4);
-    this.settings = options.settings ?? defaultSettings(constrained);
+    this.settings = options.settings ?? browserSettings();
     validateSettings(this.settings);
   }
 

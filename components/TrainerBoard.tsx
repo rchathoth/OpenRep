@@ -13,6 +13,8 @@ import SuccessOverlay from "@/components/SuccessOverlay";
 import { applyUci, findLegalMove, toUci } from "@/lib/training";
 import { sampleReply } from "@/lib/opponent";
 import { readReplyPosition, readTrainingPosition, MAX_TRAINING_PLIES, type TrainingPosition } from "@/lib/session";
+import { browserAnalysisStore } from "@/lib/analysis-store";
+import openings from "@/lib/openings.json";
 import { TrainingAnalysis, TrainingAnalysisCache } from "@/lib/training-analysis";
 import TrainingCompleteDialog from "@/components/TrainingCompleteDialog";
 import { getTabEngine, subscribeEngine, getEngineStatus, getInitialEngineStatus } from "@/lib/engine/tab-engine";
@@ -23,7 +25,7 @@ type TrainerBoardProps = { startingFen: string; playerSide: "w" | "b"; boardOrie
 type Phase = "ready" | "checking" | "error";
 type Snapshot = TrainingPosition & { moves: Move[] };
 
-const tabCache = new TrainingAnalysisCache();
+const tabCache = new TrainingAnalysisCache(openings, browserAnalysisStore());
 const pieceAnimationMs = 100;
 const motionQuery = "(prefers-reduced-motion: reduce)";
 const prefersReducedMotion = () => matchMedia(motionQuery).matches;
@@ -60,6 +62,7 @@ export default function TrainerBoard({ startingFen, playerSide, boardOrientation
   const replying = useRef<TrainingPosition | null>(null);
   const hintRequest = useRef<TrainingPosition | null>(null);
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [engineFen, setEngineFen] = useState<string | null>(null);
   const engineStatus = useSyncExternalStore(subscribeEngine, getEngineStatus, getInitialEngineStatus);
   const reducedMotion = useSyncExternalStore(subscribeMotion, prefersReducedMotion, initialReducedMotion);
   const animationDuration = reducedMotion ? 0 : pieceAnimationMs;
@@ -70,8 +73,7 @@ export default function TrainerBoard({ startingFen, playerSide, boardOrientation
   useEffect(() => {
     const controller = new AbortController();
     const engine = getTabEngine();
-    analysis.current = new TrainingAnalysis(engine, tabCache, controller.signal);
-    void engine.initialize().catch(() => {});
+    analysis.current = new TrainingAnalysis(engine, tabCache, controller.signal, setEngineFen);
     return () => {
       controller.abort();
       analysis.current = null;
@@ -156,7 +158,8 @@ export default function TrainerBoard({ startingFen, playerSide, boardOrientation
     });
   }, [game, playerTurn, playReply, snapshot]);
 
-  const needsEngine = snapshot.legalMoves.length !== 1;
+  // Cached positions are playable even if the WASM worker is still loading or failed.
+  const needsEngine = engineFen === fen && !complete;
   const starting = engineStatus === "starting" && needsEngine;
   const unavailable = engineStatus === "unavailable" && needsEngine;
   const waitingForReply = !playerTurn && phase !== "error" && !complete;

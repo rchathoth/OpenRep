@@ -1,5 +1,6 @@
 "use client";
 
+import { getTabEngine } from "@/lib/engine/tab-engine";
 import { useBoardTap } from "@/components/useBoardTap";
 import { boardAppearance } from "@/components/boardAppearance";
 import { Icon } from "@/components/Brand";
@@ -60,12 +61,7 @@ export default function PositionSetup({ onStartTraining, onBack }: PositionSetup
       cancelIdle = undefined;
       if (document.visibilityState === "visible") {
         warmed = true;
-        // Load the lazy trainer during the same idle period so a warmed
-        // setup can enter training even if the connection drops.
-        void Promise.all([
-          import("@/lib/engine/tab-engine"),
-          import("@/components/TrainerBoard"),
-        ]).then(([{ getTabEngine }]) => getTabEngine().initialize()).catch(() => {});
+        void getTabEngine().initialize().catch(() => {});
       }
     };
     const schedule = () => {

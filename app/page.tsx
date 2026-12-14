@@ -2,14 +2,9 @@
 
 import { useCallback, useEffect, useState } from "react";
 import PositionSetup from "@/components/PositionSetup";
-import dynamic from "next/dynamic";
+import TrainerBoard from "@/components/TrainerBoard";
 import { BrandMark } from "@/components/Brand";
 import { addCompletedLine, readSavedLines, writeSavedLines, type SavedLine } from "@/lib/saved-lines";
-
-const TrainerBoard = dynamic(() => import("@/components/TrainerBoard"), {
-  ssr: false,
-  loading: () => <p role="status">Loading training…</p>,
-});
 
 type Screen = { kind: "home" } | { kind: "setup" } | { kind: "training"; line: SavedLine; session: number };
 

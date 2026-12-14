@@ -11,6 +11,8 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
   async function makePage(mock = false) {
     const context = await browser.newContext({ viewport: { width: 1000, height: 1100 }, hasTouch: true });
     if (mock) await context.addInitScript(() => {
+      // Exercise live searches across navigations, including storage-denied browsers.
+      Object.defineProperty(window, "indexedDB", { get() { throw new DOMException("Blocked", "SecurityError"); } });
       window.engineMock = { mode: 'ok', calls: [], results: [], stops: [], initialized: 0, terminated: 0, delay: 250, initDelay: 150, script: [], replies: [], hold: false };
       window.Worker = class {
         postMessage(message) {
@@ -66,6 +68,8 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
       }, { mode, replyMoves, playerMoves, hold });
       await page.getByRole('button', { name: 'Build your line' }).click();
       await page.getByLabel('Position name').fill('Test position');
+      // Keep scripted engine cases outside the bundled standard opening tree.
+      if (await page.evaluate(() => !!window.engineMock)) await page.getByLabel('White kingside', { exact: true }).uncheck();
       if (side === 'b') await page.getByLabel('I play').selectOption('b');
       await page.getByRole('button', { name: 'Save and start training' }).click();
       if (wait) await ready();
@@ -103,13 +107,16 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
       window.Worker = class extends BrowserWorker {
         constructor(...args) {
           super(...args);
+          window.engineStarted = true;
           this.addEventListener('message', ({ data }) => { if (data?.type === 'ready') window.stockfishReady = true; });
         }
       };
     });
+    await live.context.addInitScript(() => { Math.random = () => 0.05; });
     await live.page.goto(base);
     await live.page.getByRole('button', { name: 'Build your line' }).click();
     await live.page.getByLabel('Position name').fill('Offline position');
+    await live.page.getByLabel('White kingside', { exact: true }).uncheck();
     await live.page.waitForFunction(() => window.stockfishReady);
     const wasm = await live.page.request.get(`${base}/engine/stockfish-19.0.0/stockfish-19-lite-single.wasm`);
     assert.equal(wasm.status(), 200); assert.match(wasm.headers()['content-type'], /application\/wasm/);
@@ -120,12 +127,14 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await live.context.setOffline(true);
     await live.page.getByRole('button', { name: 'Save and start training' }).click();
     await h.ready();
+    const offlineMoves = [];
     for (let turn = 0; turn < 2; turn++) {
       const before = await h.fen();
       await live.page.getByRole('button', { name: 'Hint', exact: true }).click();
       await live.page.waitForFunction(() => document.querySelector('[data-hint-stage="1"]'));
       await live.page.getByRole('button', { name: 'Hint', exact: true }).click();
       const move = await live.page.locator('.board-shell').getAttribute('data-hint-move');
+      offlineMoves.push(move);
       assert.match(move, /^[a-h][1-8][a-h][1-8][qrbn]?$/);
       const copy = new Chess(before); copy.move({ from: move.slice(0, 2), to: move.slice(2, 4), promotion: move[4] });
       await h.drop(move.slice(0, 2), move.slice(2, 4));
@@ -136,11 +145,46 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await live.page.waitForTimeout(350);
     await live.page.screenshot({ path: '/private/tmp/openreps-desktop.png', fullPage: true });
     await live.context.setOffline(false);
+    // Reopen the custom position in a fresh document. The first two turns
+    // must have survived in IndexedDB, including the eligible reply set.
+    await live.page.reload();
+    await live.page.getByRole('button', { name: 'Practice', exact: true }).waitFor();
+    await live.context.setOffline(true);
+    actions.length = 0;
+    await live.page.getByRole('button', { name: 'Practice', exact: true }).click();
+    for (const [turn, move] of offlineMoves.entries()) {
+      const hintButton = live.page.getByRole('button', { name: 'Hint', exact: true });
+      await hintButton.click();
+      await live.page.waitForFunction(() => document.querySelector('[data-hint-stage="1"]'));
+      await hintButton.click();
+      assert.equal(await live.page.locator('.board-shell').getAttribute('data-hint-move'), move);
+      if (turn === 0) {
+        await h.drop(move.slice(0, 2), move.slice(2, 4));
+        await live.page.waitForFunction(() => document.querySelector('.session-progress')?.value === 2);
+      }
+    }
+    assert.equal(await live.page.evaluate(() => !!window.engineStarted), false);
+    assert.deepEqual(actions, []);
+    console.log('PASS offline IndexedDB replay after reload without initializing Stockfish');
+    await live.context.setOffline(false);
     await h.start('b'); assert.equal(new Chess(await h.fen()).turn(), 'b');
     await live.page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await live.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await live.page.waitForTimeout(350);
     await live.page.screenshot({ path: '/private/tmp/openreps-mobile.png', fullPage: true });
+    // Reopen the standard line as Black with an empty in-memory cache and no network.
+    await live.page.reload();
+    const blackLine = live.page.getByRole('button', { name: 'Practice', exact: true }).last();
+    await blackLine.waitFor();
+    await live.context.setOffline(true);
+    actions.length = 0;
+    await blackLine.click();
+    await live.page.waitForFunction(() => document.querySelector('.session-progress')?.value === 1);
+    await live.page.getByRole('button', { name: 'Hint', exact: true }).click();
+    await live.page.waitForFunction(() => document.querySelector('[data-hint-stage="1"]'));
+    assert.equal(await live.page.evaluate(() => !!window.engineStarted), false);
+    assert.deepEqual(actions, []);
+    console.log('PASS offline book opening and Black hint without starting Stockfish');
     await live.context.close();
     console.log('PASS real WASM initialization, MIME/cache headers, removed eval endpoint, offline start from warmed setup, two offline turns, hints, Black start and mobile');
 
@@ -159,7 +203,7 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     assert.equal((await calls())[0].multiPV, 5);
     await start('w', 'ok', true, ['c7c5']);
     await page.waitForFunction(() => window.engineMock.results.length === 2);
-    assert.equal(await fen(), new Chess().fen());
+    assert.equal(await fen(), new Chess().fen().replace('KQkq', 'Qkq'));
     assert.deepEqual((await calls()).map(call => call.multiPV), [1, 5]);
     await page.evaluate(() => {
       const progress = document.querySelector('.session-progress');
@@ -427,6 +471,7 @@ const base = process.env.TEST_URL || 'http://localhost:3000';
     await page.evaluate(() => { window.engineMock.initDelay = 750; });
     await page.getByRole('button', { name: 'Build your line' }).click();
     await page.getByLabel('Position name').fill('Black position');
+    await page.getByLabel('White kingside', { exact: true }).uncheck();
     await page.waitForFunction(() => window.engineMock.initialized === 1);
     await page.getByLabel('I play').selectOption('b');
     await visibility('hidden');

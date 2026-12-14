@@ -2,7 +2,7 @@ import { EngineClient } from "./engine-client";
 import type { EngineStatus } from "./types";
 
 let client: EngineClient | undefined;
-let status: EngineStatus = "starting";
+let status: EngineStatus | "idle" = "idle";
 const listeners = new Set<() => void>();
 
 export function getTabEngine() {
@@ -28,4 +28,4 @@ export function subscribeEngine(notify: () => void) {
 }
 
 export const getEngineStatus = () => status;
-export const getInitialEngineStatus = () => "starting" as const;
+export const getInitialEngineStatus = () => "idle" as const;
